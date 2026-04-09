@@ -1,0 +1,890 @@
+ad-dashboard/
+├─ app.py
+├─ requirements.txt
+├─ core/
+│  ├─ __init__.py
+│  ├─ file_loader.py
+│  ├─ formula_engine.py
+│  ├─ mapper.py
+│  ├─ reporter.py
+│  ├─ transformer.py
+│  └─ validator.py
+└─ utils/
+   ├─ __init__.py
+   └─ helpers.py
+streamlit>=1.44
+pandas>=2.2
+openpyxl>=3.1
+xlrd>=2.0
+google-cloud-storage>=2.16
+# empty
+# empty
+import pandas as pd
+
+
+def load_file(uploaded_file, sheet_name=0, header=0):
+    file_name = uploaded_file.name.lower()
+
+    if file_name.endswith(".csv"):
+        return pd.read_csv(uploaded_file)
+
+    if file_name.endswith(".xlsx") or file_name.endswith(".xls"):
+        return pd.read_excel(uploaded_file, sheet_name=sheet_name, header=header)
+
+    raise ValueError("지원하지 않는 파일 형식입니다. CSV 또는 XLSX만 가능합니다.")
+import pandas as pd
+
+
+def apply_column_mapping(df, mapping, media_name, schema_config):
+    standard_columns = schema_config.get("standard_columns", [])
+    default_values = schema_config.get("default_values", {})
+
+    result = pd.DataFrame()
+
+    for standard_col in standard_columns:
+        if standard_col == "매체":
+            result[standard_col] = media_name
+            continue
+
+        source_col = mapping.get(standard_col)
+
+        if source_col and source_col in df.columns:
+            result[standard_col] = df[source_col]
+        else:
+            result[standard_col] = default_values.get(standard_col, "")
+
+    return result
+import pandas as pd
+
+
+def transform_standardized_df(df, schema_config):
+    result = df.copy()
+    numeric_columns = schema_config.get("numeric_columns", [])
+
+    if "date" in result.columns:
+        result["date"] = pd.to_datetime(result["date"], errors="coerce")
+        result["date"] = result["date"].dt.strftime("%Y-%m-%d")
+
+    for col in numeric_columns:
+        if col in result.columns:
+            result[col] = pd.to_numeric(result[col], errors="coerce").fillna(0)
+
+    return result
+def validate_mapping(mapping, schema_config):
+    required_fields = schema_config.get("required_fields", [])
+    missing = [field for field in required_fields if not mapping.get(field)]
+    return missing
+def get_summary(df):
+    summary = {
+        "총 비용": df["비용(-vat)"].sum() if "비용(-vat)" in df.columns else 0,
+        "총 클릭수": df["클릭수"].sum() if "클릭수" in df.columns else 0,
+        "총 노출수": df["노출수"].sum() if "노출수" in df.columns else 0,
+        "총 매출": df["매출"].sum() if "매출" in df.columns else 0,
+    }
+    return summary
+import pandas as pd
+
+
+def apply_simple_formula(series, formula):
+    if formula is None:
+        return series
+
+    formula = str(formula).strip()
+
+    if formula == "":
+        return series
+
+    series = pd.to_numeric(series, errors="coerce").fillna(0)
+
+    operator = formula[0]
+    number_text = formula[1:].strip()
+
+    if operator not in ["*", "/", "+", "-"]:
+        raise ValueError(f"지원하지 않는 수식 형식입니다: {formula}")
+
+    try:
+        number = float(number_text)
+    except ValueError as exc:
+        raise ValueError(f"수식 숫자값이 올바르지 않습니다: {formula}") from exc
+
+    if operator == "*":
+        return series * number
+    if operator == "/":
+        if number == 0:
+            raise ValueError("0으로 나눌 수 없습니다.")
+        return series / number
+    if operator == "+":
+        return series + number
+    if operator == "-":
+        return series - number
+
+    return series
+
+
+def apply_column_formulas(df, column_formulas):
+    result = df.copy()
+
+    if not column_formulas:
+        return result
+
+    for column_name, formula in column_formulas.items():
+        if column_name in result.columns and formula:
+            result[column_name] = apply_simple_formula(result[column_name], formula)
+
+    return result
+import json
+from datetime import datetime
+
+import streamlit as st
+from google.cloud import storage
+
+
+DEFAULT_SCHEMA_NAME = "기본스키마"
+
+DEFAULT_SCHEMA = {
+    "schema_name": DEFAULT_SCHEMA_NAME,
+    "standard_columns": [
+        "date",
+        "매체",
+        "캠페인",
+        "광고그룹",
+        "광고소재",
+        "노출수",
+        "클릭수",
+        "비용(-vat)",
+        "조회수",
+        "도달수",
+        "구매",
+        "매출"
+    ],
+    "numeric_columns": [
+        "노출수",
+        "클릭수",
+        "비용(-vat)",
+        "조회수",
+        "도달수",
+        "구매",
+        "매출"
+    ],
+    "default_values": {
+        "조회수": 0,
+        "도달수": 0,
+        "구매": 0,
+        "매출": 0,
+        "노출수": 0,
+        "클릭수": 0,
+        "비용(-vat)": 0
+    },
+    "required_fields": [
+        "date",
+        "캠페인"
+    ],
+    "updated_at": None
+}
+
+
+def sanitize_name(name: str) -> str:
+    return name.strip().lower().replace(" ", "_")
+
+
+@st.cache_resource
+def get_storage_client():
+    service_account_info = dict(st.secrets["gcp_service_account"])
+    return storage.Client.from_service_account_info(service_account_info)
+
+
+def get_bucket_name() -> str:
+    return st.secrets["app_config"]["gcs_bucket_name"]
+
+
+def _upload_json(path: str, payload: dict) -> None:
+    client = get_storage_client()
+    bucket = client.bucket(get_bucket_name())
+    blob = bucket.blob(path)
+    blob.upload_from_string(
+        json.dumps(payload, ensure_ascii=False, indent=2),
+        content_type="application/json"
+    )
+
+
+def _download_json(path: str):
+    client = get_storage_client()
+    bucket = client.bucket(get_bucket_name())
+    blob = bucket.blob(path)
+
+    if not blob.exists():
+        return None
+
+    return json.loads(blob.download_as_text(encoding="utf-8"))
+
+
+def _delete_blob(path: str):
+    client = get_storage_client()
+    bucket = client.bucket(get_bucket_name())
+    blob = bucket.blob(path)
+
+    if blob.exists():
+        blob.delete()
+        return True
+
+    return False
+
+
+def _list_json_names(prefix: str):
+    client = get_storage_client()
+    blobs = client.list_blobs(get_bucket_name(), prefix=prefix)
+
+    names = []
+    for blob in blobs:
+        if blob.name.endswith(".json"):
+            names.append(blob.name)
+
+    return names
+
+
+def _copy_prefix(old_prefix: str, new_prefix: str):
+    client = get_storage_client()
+    bucket = client.bucket(get_bucket_name())
+    blobs = list(client.list_blobs(get_bucket_name(), prefix=old_prefix))
+
+    for blob in blobs:
+        new_name = blob.name.replace(old_prefix, new_prefix, 1)
+        bucket.copy_blob(blob, bucket, new_name)
+
+    for blob in blobs:
+        blob.delete()
+
+
+def get_schema_path(schema_name: str) -> str:
+    return f"schemas/{sanitize_name(schema_name)}.json"
+
+
+def get_media_config_path(schema_name: str, media_name: str) -> str:
+    return f"media_configs/{sanitize_name(schema_name)}/{sanitize_name(media_name)}.json"
+
+
+def get_schema_media_prefix(schema_name: str) -> str:
+    return f"media_configs/{sanitize_name(schema_name)}/"
+
+
+def ensure_default_schema():
+    schema_names = list_saved_schemas()
+    if not schema_names:
+        save_schema_config(
+            schema_name=DEFAULT_SCHEMA_NAME,
+            standard_columns=DEFAULT_SCHEMA["standard_columns"],
+            numeric_columns=DEFAULT_SCHEMA["numeric_columns"],
+            default_values=DEFAULT_SCHEMA["default_values"],
+            required_fields=DEFAULT_SCHEMA["required_fields"]
+        )
+
+
+def list_saved_schemas():
+    files = _list_json_names("schemas/")
+    result = [path.split("/")[-1].replace(".json", "") for path in files]
+    return sorted(result)
+
+
+def load_schema_config(schema_name: str):
+    return _download_json(get_schema_path(schema_name))
+
+
+def save_schema_config(schema_name, standard_columns, numeric_columns, default_values, required_fields):
+    payload = {
+        "schema_name": schema_name,
+        "standard_columns": standard_columns,
+        "numeric_columns": numeric_columns,
+        "default_values": default_values,
+        "required_fields": required_fields,
+        "updated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    }
+    path = get_schema_path(schema_name)
+    _upload_json(path, payload)
+    return path
+
+
+def reset_schema_config(schema_name):
+    return save_schema_config(
+        schema_name=schema_name,
+        standard_columns=DEFAULT_SCHEMA["standard_columns"],
+        numeric_columns=DEFAULT_SCHEMA["numeric_columns"],
+        default_values=DEFAULT_SCHEMA["default_values"],
+        required_fields=DEFAULT_SCHEMA["required_fields"]
+    )
+
+
+def delete_schema_config(schema_name):
+    schema_path = get_schema_path(schema_name)
+    media_prefix = get_schema_media_prefix(schema_name)
+
+    deleted_schema = _delete_blob(schema_path)
+
+    client = get_storage_client()
+    bucket = client.bucket(get_bucket_name())
+    blobs = list(client.list_blobs(get_bucket_name(), prefix=media_prefix))
+    for blob in blobs:
+        blob.delete()
+
+    return deleted_schema, schema_path
+
+
+def rename_schema_config(old_schema_name, new_schema_name):
+    old_schema_path = get_schema_path(old_schema_name)
+    new_schema_path = get_schema_path(new_schema_name)
+
+    existing_new = _download_json(new_schema_path)
+    if existing_new is not None:
+        return False, "변경할 이름의 스키마가 이미 존재합니다."
+
+    old_schema = _download_json(old_schema_path)
+    if old_schema is None:
+        return False, "기존 스키마 파일이 없습니다."
+
+    old_schema["schema_name"] = new_schema_name
+    old_schema["updated_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+    _upload_json(new_schema_path, old_schema)
+    _delete_blob(old_schema_path)
+
+    old_prefix = get_schema_media_prefix(old_schema_name)
+    new_prefix = get_schema_media_prefix(new_schema_name)
+    _copy_prefix(old_prefix, new_prefix)
+
+    return True, new_schema_path
+
+
+def list_saved_media_configs(schema_name):
+    files = _list_json_names(get_schema_media_prefix(schema_name))
+    result = [path.split("/")[-1].replace(".json", "") for path in files]
+    return sorted(result)
+
+
+def load_media_config(schema_name, media_name):
+    return _download_json(get_media_config_path(schema_name, media_name))
+
+
+def save_media_config(schema_name, media_name, mapping, sheet_name=0, header=0, column_formulas=None):
+    if column_formulas is None:
+        column_formulas = {}
+
+    payload = {
+        "schema_name": schema_name,
+        "media_name": media_name,
+        "sheet_name": sheet_name,
+        "header": header,
+        "mapping": mapping,
+        "column_formulas": column_formulas,
+        "updated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    }
+
+    path = get_media_config_path(schema_name, media_name)
+    _upload_json(path, payload)
+    return path
+
+
+def delete_media_config(schema_name, media_name):
+    path = get_media_config_path(schema_name, media_name)
+    deleted = _delete_blob(path)
+    return deleted, path
+
+
+def rename_media_config(schema_name, old_media_name, new_media_name):
+    old_path = get_media_config_path(schema_name, old_media_name)
+    new_path = get_media_config_path(schema_name, new_media_name)
+
+    config = _download_json(old_path)
+    if config is None:
+        return False, "기존 매체 설정 파일이 없습니다."
+
+    if _download_json(new_path) is not None:
+        return False, "변경할 이름의 설정 파일이 이미 존재합니다."
+
+    config["media_name"] = new_media_name
+    config["updated_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+    _upload_json(new_path, config)
+    _delete_blob(old_path)
+
+    return True, new_path
+import json
+import streamlit as st
+import pandas as pd
+
+from core.file_loader import load_file
+from core.mapper import apply_column_mapping
+from core.transformer import transform_standardized_df
+from core.validator import validate_mapping
+from core.reporter import get_summary
+from core.formula_engine import apply_column_formulas
+from utils.helpers import (
+    ensure_default_schema,
+    list_saved_schemas,
+    load_schema_config,
+    save_schema_config,
+    reset_schema_config,
+    delete_schema_config,
+    rename_schema_config,
+    load_media_config,
+    save_media_config,
+    list_saved_media_configs,
+    delete_media_config,
+    rename_media_config,
+)
+
+st.set_page_config(
+    page_title="광고 데이터 통합 표준화 대시보드",
+    layout="wide",
+    initial_sidebar_state="collapsed"
+)
+
+ensure_default_schema()
+
+st.title("광고 데이터 통합 표준화 대시보드")
+st.caption("스키마 설정 + 매체 설정 관리 + 단일 파일 매핑 저장 + 다중 파일 통합 표준화")
+
+saved_schema_names = list_saved_schemas()
+schema_options = saved_schema_names + ["새 스키마 직접 입력"]
+
+st.subheader("현재 사용할 스키마 선택")
+
+selected_schema_option = st.selectbox(
+    "스키마 선택",
+    schema_options,
+    index=0,
+    key="schema_select_top"
+)
+
+if selected_schema_option == "새 스키마 직접 입력":
+    active_schema_name = st.text_input("새 스키마명 입력", value="", key="new_schema_name_top")
+else:
+    active_schema_name = selected_schema_option
+
+if not active_schema_name.strip():
+    st.warning("먼저 사용할 스키마를 선택하거나 새 스키마명을 입력해 주세요.")
+    st.stop()
+
+schema_config = load_schema_config(active_schema_name)
+
+if schema_config is None:
+    schema_config = {
+        "schema_name": active_schema_name,
+        "standard_columns": [
+            "date", "매체", "캠페인", "광고그룹", "광고소재",
+            "노출수", "클릭수", "비용(-vat)", "조회수", "도달수", "구매", "매출"
+        ],
+        "numeric_columns": [
+            "노출수", "클릭수", "비용(-vat)", "조회수", "도달수", "구매", "매출"
+        ],
+        "default_values": {
+            "조회수": 0,
+            "도달수": 0,
+            "구매": 0,
+            "매출": 0,
+            "노출수": 0,
+            "클릭수": 0,
+            "비용(-vat)": 0
+        },
+        "required_fields": ["date", "캠페인"],
+        "updated_at": "-"
+    }
+
+st.info(f"현재 활성 스키마: {active_schema_name}")
+
+standard_columns = schema_config.get("standard_columns", [])
+numeric_columns = schema_config.get("numeric_columns", [])
+default_values = schema_config.get("default_values", {})
+required_fields = schema_config.get("required_fields", [])
+
+saved_media_names = list_saved_media_configs(active_schema_name)
+
+tab0, tab1, tab2 = st.tabs([
+    "스키마 설정",
+    "매체 설정 관리",
+    "다중 파일 통합 표준화"
+])
+
+with tab0:
+    st.subheader("스키마 설정")
+    st.write("현재 스키마:", active_schema_name)
+    st.write("마지막 수정:", schema_config.get("updated_at", "-"))
+
+    with st.expander("스키마 관리"):
+        rename_schema_new_name = st.text_input(
+            "변경할 새 스키마명",
+            value="",
+            key="rename_schema_new_name"
+        )
+
+        col_schema_manage_1, col_schema_manage_2 = st.columns(2)
+
+        with col_schema_manage_1:
+            if st.button("스키마 이름 변경", use_container_width=True):
+                if selected_schema_option == "새 스키마 직접 입력":
+                    st.error("저장된 스키마를 선택한 뒤 이름을 변경해 주세요.")
+                elif not rename_schema_new_name.strip():
+                    st.error("새 스키마명을 입력해 주세요.")
+                else:
+                    success, message = rename_schema_config(
+                        active_schema_name,
+                        rename_schema_new_name.strip()
+                    )
+                    if success:
+                        st.success(f"스키마 이름 변경 완료: {message}")
+                        st.rerun()
+                    else:
+                        st.error(message)
+
+        with col_schema_manage_2:
+            delete_schema_confirm = st.checkbox(
+                f"'{active_schema_name}' 스키마를 삭제하는 것을 확인합니다.",
+                key="delete_schema_confirm"
+            )
+
+            if st.button("저장된 스키마 삭제", use_container_width=True):
+                if selected_schema_option == "새 스키마 직접 입력":
+                    st.error("저장된 스키마를 선택한 뒤 삭제해 주세요.")
+                elif not delete_schema_confirm:
+                    st.error("삭제 전에 확인 체크박스를 선택해 주세요.")
+                elif len(saved_schema_names) <= 1:
+                    st.error("최소 1개의 스키마는 남아 있어야 합니다.")
+                else:
+                    success, message = delete_schema_config(active_schema_name)
+                    if success:
+                        st.success(f"스키마 삭제 완료: {message}")
+                        st.rerun()
+                    else:
+                        st.error("삭제할 스키마 파일이 없습니다.")
+
+    standard_columns_text = st.text_area(
+        "표준 컬럼 목록 (한 줄에 하나씩 입력)",
+        value="\n".join(standard_columns),
+        height=220
+    )
+
+    numeric_columns_text = st.text_area(
+        "숫자형 컬럼 목록 (한 줄에 하나씩 입력)",
+        value="\n".join(numeric_columns),
+        height=160
+    )
+
+    required_fields_text = st.text_area(
+        "필수 매핑 컬럼 목록 (한 줄에 하나씩 입력)",
+        value="\n".join(required_fields),
+        height=120
+    )
+
+    default_values_text = st.text_area(
+        "기본값(JSON 형식)",
+        value=json.dumps(default_values, ensure_ascii=False, indent=2),
+        height=220
+    )
+
+    col_schema_1, col_schema_2 = st.columns(2)
+
+    with col_schema_1:
+        if st.button("스키마 저장", use_container_width=True):
+            try:
+                new_standard_columns = [x.strip() for x in standard_columns_text.split("\n") if x.strip()]
+                new_numeric_columns = [x.strip() for x in numeric_columns_text.split("\n") if x.strip()]
+                new_required_fields = [x.strip() for x in required_fields_text.split("\n") if x.strip()]
+                new_default_values = json.loads(default_values_text)
+
+                save_schema_config(
+                    schema_name=active_schema_name,
+                    standard_columns=new_standard_columns,
+                    numeric_columns=new_numeric_columns,
+                    default_values=new_default_values,
+                    required_fields=new_required_fields
+                )
+                st.success("스키마 저장 완료")
+                st.rerun()
+            except Exception as e:
+                st.error(f"스키마 저장 실패: {e}")
+
+    with col_schema_2:
+        reset_confirm = st.checkbox(
+            "현재 스키마를 기본 스키마 구조로 초기화하는 것을 확인합니다.",
+            key="reset_schema_confirm"
+        )
+
+        if st.button("현재 스키마 초기화", use_container_width=True):
+            if not reset_confirm:
+                st.error("초기화 전에 확인 체크박스를 선택해 주세요.")
+            else:
+                reset_schema_config(active_schema_name)
+                st.success("현재 스키마 초기화 완료")
+                st.rerun()
+
+with tab1:
+    st.subheader("매체 설정 관리")
+
+    media_options = saved_media_names + ["새 매체 직접 입력"]
+
+    if saved_media_names:
+        selected_media = st.selectbox(
+            "매체 선택",
+            media_options,
+            index=0,
+            key="media_select_manage"
+        )
+    else:
+        selected_media = "새 매체 직접 입력"
+        st.info("현재 스키마에 저장된 매체가 없습니다. 새 매체명을 입력해 주세요.")
+
+    if selected_media == "새 매체 직접 입력":
+        media_name = st.text_input("새 매체명 입력", value="", key="new_media_name_manage")
+    else:
+        media_name = selected_media
+
+    if media_name:
+        st.write(f"현재 선택된 매체: {media_name}")
+        st.write(f"적용 스키마: {active_schema_name}")
+
+    saved_config = load_media_config(active_schema_name, media_name) if media_name.strip() and selected_media != "새 매체 직접 입력" else None
+
+    if media_name.strip():
+        if saved_config:
+            st.success(f"저장된 설정을 불러왔습니다. 마지막 수정: {saved_config.get('updated_at', '-')}")
+        else:
+            st.info("저장된 설정이 없습니다. 파일 업로드 후 매핑을 저장해 주세요.")
+
+    if selected_media != "새 매체 직접 입력" and media_name.strip():
+        with st.expander("저장된 매체 관리"):
+            rename_new_name = st.text_input("변경할 새 매체명", value="", key="rename_new_name")
+
+            col_manage_1, col_manage_2 = st.columns(2)
+
+            with col_manage_1:
+                if st.button("매체 이름 변경", use_container_width=True):
+                    if not rename_new_name.strip():
+                        st.error("새 매체명을 입력해 주세요.")
+                    else:
+                        success, message = rename_media_config(active_schema_name, media_name, rename_new_name.strip())
+                        if success:
+                            st.success(f"이름 변경 완료: {message}")
+                            st.rerun()
+                        else:
+                            st.error(message)
+
+            with col_manage_2:
+                delete_confirm = st.checkbox(
+                    f"'{media_name}' 매체 설정을 삭제하는 것을 확인합니다.",
+                    key="delete_confirm_checkbox"
+                )
+
+                if st.button("저장된 매체 삭제", use_container_width=True):
+                    if not delete_confirm:
+                        st.error("삭제 전에 확인 체크박스를 선택해 주세요.")
+                    else:
+                        success, message = delete_media_config(active_schema_name, media_name)
+                        if success:
+                            st.success(f"삭제 완료: {message}")
+                            st.rerun()
+                        else:
+                            st.error("삭제할 설정 파일이 없습니다.")
+
+    uploaded_file_manage = st.file_uploader(
+        "매핑 저장용 파일 업로드",
+        type=["csv", "xlsx", "xls"],
+        key="uploaded_file_manage"
+    )
+
+    if uploaded_file_manage is not None:
+        if not media_name.strip():
+            st.warning("먼저 매체를 선택하거나 새 매체명을 입력해 주세요.")
+        else:
+            try:
+                raw_df = load_file(uploaded_file_manage)
+
+                if isinstance(raw_df, dict):
+                    first_sheet = list(raw_df.keys())[0]
+                    raw_df = raw_df[first_sheet]
+                    st.info(f"엑셀 다중 시트 감지 → '{first_sheet}' 시트 사용")
+
+                st.subheader("원본 데이터 미리보기")
+                st.dataframe(raw_df.head(), use_container_width=True)
+
+                st.subheader("컬럼 매핑")
+                mapping = {}
+                original_columns = ["선택 안 함"] + list(raw_df.columns)
+
+                current_saved_config = load_media_config(active_schema_name, media_name) if media_name.strip() else None
+                saved_mapping = current_saved_config.get("mapping", {}) if current_saved_config else {}
+                saved_formulas = current_saved_config.get("column_formulas", {}) if current_saved_config else {}
+
+                for standard_col in standard_columns:
+                    if standard_col == "매체":
+                        continue
+
+                    default_value = saved_mapping.get(standard_col)
+                    if default_value in raw_df.columns:
+                        default_index = original_columns.index(default_value)
+                    else:
+                        default_index = 0
+
+                    selected = st.selectbox(
+                        f"{standard_col} ← 원본 컬럼 선택",
+                        original_columns,
+                        index=default_index,
+                        key=f"mapping_manage_{standard_col}"
+                    )
+
+                    mapping[standard_col] = None if selected == "선택 안 함" else selected
+
+                st.subheader("컬럼별 후처리 수식")
+                st.caption("지원 형식: *1.15, /1.1, +1000, -500")
+
+                cost_formula = st.text_input(
+                    "비용(-vat) 수식",
+                    value=saved_formulas.get("비용(-vat)", ""),
+                    key="cost_formula_input"
+                )
+
+                column_formulas = {
+                    "비용(-vat)": cost_formula.strip()
+                }
+
+                col1, col2 = st.columns(2)
+
+                with col1:
+                    if st.button("매핑 저장", use_container_width=True):
+                        path = save_media_config(
+                            schema_name=active_schema_name,
+                            media_name=media_name,
+                            mapping=mapping,
+                            sheet_name=0,
+                            header=0,
+                            column_formulas=column_formulas
+                        )
+                        st.success(f"매핑 저장 완료: {path}")
+
+                with col2:
+                    if st.button("표준화 미리보기", use_container_width=True):
+                        missing_required = validate_mapping(mapping, schema_config)
+
+                        if missing_required:
+                            st.error(f"필수 매핑이 누락되었습니다: {missing_required}")
+                        else:
+                            standardized_df = apply_column_mapping(raw_df, mapping, media_name, schema_config)
+                            final_df = transform_standardized_df(standardized_df, schema_config)
+                            final_df = apply_column_formulas(final_df, column_formulas)
+
+                            st.subheader("표준화 결과 미리보기")
+                            st.dataframe(final_df.head(), use_container_width=True)
+
+                            csv_data = final_df.to_csv(index=False).encode("utf-8-sig")
+                            st.download_button(
+                                label="표준화 CSV 다운로드",
+                                data=csv_data,
+                                file_name=f"{media_name}_standardized_ad_data.csv",
+                                mime="text/csv"
+                            )
+
+            except Exception as e:
+                st.error(f"처리 실패: {e}")
+
+with tab2:
+    st.subheader("다중 파일 통합 표준화")
+
+    if not saved_media_names:
+        st.warning("현재 스키마에 저장된 매체 설정이 없습니다. 먼저 '매체 설정 관리' 탭에서 매핑을 저장해 주세요.")
+    else:
+        uploaded_files = st.file_uploader(
+            "광고 리포트 파일 여러 개 업로드",
+            type=["csv", "xlsx", "xls"],
+            accept_multiple_files=True,
+            key="uploaded_files_multi"
+        )
+
+        if uploaded_files:
+            st.write("파일별 적용 매체 선택")
+            st.write(f"현재 적용 스키마: {active_schema_name}")
+
+            file_media_map = {}
+
+            for idx, uploaded_file in enumerate(uploaded_files):
+                col_a, col_b = st.columns([2, 2])
+
+                with col_a:
+                    st.write(uploaded_file.name)
+
+                with col_b:
+                    selected_media_for_file = st.selectbox(
+                        f"{uploaded_file.name}에 적용할 매체",
+                        saved_media_names,
+                        key=f"media_select_multi_{idx}"
+                    )
+                    file_media_map[uploaded_file.name] = selected_media_for_file
+
+            if st.button("전체 표준화 실행", use_container_width=True):
+                final_result_list = []
+                processing_logs = []
+
+                for uploaded_file in uploaded_files:
+                    file_name = uploaded_file.name
+                    media_name_for_file = file_media_map[file_name]
+
+                    try:
+                        raw_df = load_file(uploaded_file)
+
+                        if isinstance(raw_df, dict):
+                            first_sheet = list(raw_df.keys())[0]
+                            raw_df = raw_df[first_sheet]
+                            processing_logs.append(f"{file_name}: 다중 시트 감지 → '{first_sheet}' 시트 사용")
+
+                        saved_config_for_file = load_media_config(active_schema_name, media_name_for_file)
+
+                        if not saved_config_for_file:
+                            processing_logs.append(f"{file_name}: 저장된 매핑 없음")
+                            continue
+
+                        mapping = saved_config_for_file.get("mapping", {})
+                        column_formulas = saved_config_for_file.get("column_formulas", {})
+
+                        missing_columns = []
+                        for standard_col, source_col in mapping.items():
+                            if source_col and source_col not in raw_df.columns:
+                                missing_columns.append(f"{standard_col} -> {source_col}")
+
+                        if missing_columns:
+                            processing_logs.append(f"{file_name}: 일부 매핑 컬럼 없음 - {', '.join(missing_columns)}")
+
+                        standardized_df = apply_column_mapping(raw_df, mapping, media_name_for_file, schema_config)
+                        transformed_df = transform_standardized_df(standardized_df, schema_config)
+                        transformed_df = apply_column_formulas(transformed_df, column_formulas)
+                        transformed_df["원본파일명"] = file_name
+                        transformed_df["적용스키마"] = active_schema_name
+
+                        final_result_list.append(transformed_df)
+                        processing_logs.append(f"{file_name}: 처리 완료")
+
+                    except Exception as e:
+                        processing_logs.append(f"{file_name}: 처리 실패 - {str(e)}")
+
+                st.subheader("처리 로그")
+                for log in processing_logs:
+                    st.write("-", log)
+
+                if final_result_list:
+                    final_df = pd.concat(final_result_list, ignore_index=True)
+
+                    st.subheader("통합 표준화 결과")
+                    st.dataframe(final_df.head(20), use_container_width=True)
+
+                    summary = get_summary(final_df)
+
+                    c1, c2, c3, c4 = st.columns(4)
+                    c1.metric("총 비용", f"{summary['총 비용']:,.0f}")
+                    c2.metric("총 클릭수", f"{summary['총 클릭수']:,.0f}")
+                    c3.metric("총 노출수", f"{summary['총 노출수']:,.0f}")
+                    c4.metric("총 매출", f"{summary['총 매출']:,.0f}")
+
+                    csv_data = final_df.to_csv(index=False).encode("utf-8-sig")
+                    st.download_button(
+                        label="통합 표준화 CSV 다운로드",
+                        data=csv_data,
+                        file_name=f"{active_schema_name}_integrated_standardized_ad_data.csv",
+                        mime="text/csv"
+                    )
+                else:
+                    st.error("정상 처리된 파일이 없어 통합 결과를 생성하지 못했습니다.")
